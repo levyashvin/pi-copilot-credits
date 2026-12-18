@@ -1,6 +1,6 @@
 {
   "name": "pi-copilot-credits",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "GitHub Copilot Business/Enterprise AI-credit tracker for pi: per-prompt credits under each response, totals in the footer",
   "keywords": [
     "pi-package",

@@ -54,6 +54,8 @@ const fmt = (t: Tally) =>
   `~${cr(t.credits)}cr${t.unpriced ? ` (+${t.unpriced} unpriced)` : ""} · ${t.requests} req · in ${k(t.input)} (cache ${k(t.cacheRead)}) · out ${k(t.output)}`;
 const isCopilot = (m: any) => m?.role === "assistant" && m.provider === PROVIDER && m.usage && typeof m.model === "string";
 // `pi --offline` / PI_OFFLINE: no automatic network activity (explicit /copilot-credits still fetches).
+// Account problems (bad/missing login, no Copilot, personal plan): shown as the reason and clear the old balance.
+class AccountError extends Error {}
 const offline = () => /^(1|true|yes)$/i.test(process.env.PI_OFFLINE ?? "");
 
 export default function (pi: ExtensionAPI) {
@@ -65,16 +67,19 @@ export default function (pi: ExtensionAPI) {
   let prices: Record<string, Price> = {};
   let quota: Quota | undefined;
   let quotaAt = 0;
+  let accountIssue: string | undefined;
   const errors: Record<string, string> = {};
   let session = empty();
   let month: Tally | undefined;
   let run: (Tally & { model: string }) | undefined;
 
-  const getJson = async (url: string, headers: Record<string, string>) => {
+  const getJson = async (url: string, headers: Record<string, string>, account = false) => {
     const res = await fetch(url, {
       headers: { Accept: "application/json", ...headers },
       signal: AbortSignal.any([abort.signal, AbortSignal.timeout(TIMEOUT_MS)]),
     });
+    if (account && res.status === 401) throw new AccountError("GitHub login expired · /login");
+    if (account && (res.status === 403 || res.status === 404)) throw new AccountError("account not connected to Copilot");
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json() as Promise<any>;
   };
@@ -94,6 +99,7 @@ export default function (pi: ExtensionAPI) {
     const parts = [`session ~${cr(session.credits)}cr`];
     if (month) parts.push(`pi month ~${cr(month.credits)}cr`);
     if (quota) parts.push(quota.entitlement > 0 ? `acct ${quota.used}/${quota.entitlement} (${Math.round((1 - quota.used / quota.entitlement) * 100)}% left)` : `acct ${quota.used} used`);
+    else if (accountIssue) parts.push(accountIssue);
     else if (errors.quota) parts.push("acct n/a");
     if (errors.prices && !Object.keys(prices).length) parts.push("prices n/a");
     const text = `copilot · ${parts.join(" · ")}`;
@@ -143,11 +149,14 @@ export default function (pi: ExtensionAPI) {
     // Needs the GitHub OAuth token (Pi keeps it as the Copilot credential's `refresh`), or COPILOT_GITHUB_TOKEN.
     const cred = (await readJson(join(getAgentDir(), "auth.json")))?.[PROVIDER];
     const token = cred?.refresh ?? process.env.COPILOT_GITHUB_TOKEN;
-    if (!token) throw new Error("no GitHub OAuth token");
+    if (!token) throw new AccountError("no GitHub login · /login");
     const host = cred?.enterpriseUrl ? `api.${String(cred.enterpriseUrl).replace(/^https?:\/\//, "").replace(/\/.*$/, "")}` : "api.github.com";
-    const d = await getJson(`https://${host}/copilot_internal/user`, { Authorization: `token ${token}`, "User-Agent": "pi-copilot-credits" });
+    const d = await getJson(`https://${host}/copilot_internal/user`, { Authorization: `token ${token}`, "User-Agent": "pi-copilot-credits" }, true);
     const p = d?.quota_snapshots?.premium_interactions;
-    if (!p) throw new Error("no credit quota on this plan");
+    const plan = String(d?.copilot_plan ?? "").toLowerCase();
+    if (!p || (plan && plan !== "business" && plan !== "enterprise")) {
+      throw new AccountError(`${typeof d?.login === "string" ? `@${d.login}` : "account"} not on a credits plan`);
+    }
     return { used: num(p.credits_used), entitlement: num(p.entitlement), resetDate: d.quota_reset_date_utc ?? d.quota_reset_date };
   };
 
@@ -166,8 +175,22 @@ export default function (pi: ExtensionAPI) {
     if (!active || (!force && Date.now() - quotaAt < QUOTA_INTERVAL_MS)) return;
     quotaAt = Date.now();
     const g = gen;
-    const q = await attempt("quota", fetchQuota);
-    if (g === gen && q) quota = q;
+    let issue: string | undefined;
+    const q = await attempt("quota", () =>
+      fetchQuota().catch((e) => {
+        if (e instanceof AccountError) issue = e.message;
+        throw e;
+      }),
+    );
+    if (g === gen) {
+      if (q) {
+        quota = q;
+        accountIssue = undefined;
+      } else if (issue) {
+        quota = undefined; // the previous account's balance no longer applies; transient errors keep it
+        accountIssue = issue;
+      }
+    }
     footer();
   };
 
@@ -279,7 +302,7 @@ export default function (pi: ExtensionAPI) {
         `Pi this period: ${month ? fmt(month) : "n/a"}`,
         quota
           ? `Account (GitHub, lags minutes): ${quota.used} / ${quota.entitlement || "∞"} used${quota.resetDate ? ` · resets ${quota.resetDate.slice(0, 10)}` : ""}`
-          : "Account: unavailable",
+          : `Account: ${accountIssue ?? "unavailable"}`,
         `Prices: ${Object.keys(prices).length} models (estimates)${errors.prices && Object.keys(prices).length ? " · using cached prices" : ""}`,
         ...Object.entries(errors).map(([w, m]) => `⚠ ${w}: ${m}`),
       ];
